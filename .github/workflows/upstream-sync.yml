@@ -33,13 +33,25 @@ jobs:
         run: |
           set -euo pipefail
           runs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/upstream-sync.yml/runs?event=schedule&per_page=20"
-          last_run="$(curl --fail --silent --show-error \
+          runs_json="$(curl --fail --silent --show-error \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "${runs_url}" | \
-            jq -r --arg current "${GITHUB_RUN_ID}" '
-              [.workflow_runs[] | select(.id|tostring != $current) | select(.status == "completed")]
-              | sort_by(.created_at) | last | .created_at // empty')"
+            "${runs_url}")"
+          last_run=""
+          while IFS=$'\t' read -r run_id created_at; do
+            jobs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100"
+            jobs_json="$(curl --fail --silent --show-error \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${jobs_url}")"
+            if jq -e '[.jobs[].steps[]? | select(.name == "Check out the mirror" and .conclusion == "success")] | length > 0' \
+              >/dev/null <<<"${jobs_json}"; then
+              last_run="${created_at}"
+              break
+            fi
+          done < <(jq -r --arg current "${GITHUB_RUN_ID}" '
+            [.workflow_runs[] | select(.id|tostring != $current) | select(.status == "completed")]
+            | sort_by(.created_at) | reverse[] | [.id, .created_at] | @tsv' <<<"${runs_json}")
           if [[ -z "${last_run}" ]]; then
             echo "No completed scheduled run found; performing the first check."
             echo "should_run=true" >> "${GITHUB_OUTPUT}"
