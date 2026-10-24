@@ -1,0 +1,113 @@
+name: Sync and build from Codeberg
+
+on:
+  # GitHub cron cannot express a true 18-hour interval.  Wake every six hours and
+  # use the Actions API below to run the sync only when 18 hours have elapsed.
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: https://codeberg.org/dabao1955/exe-reverse.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  sync:
+    name: Check, build, and publish upstream changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce the 18-hour cadence
+        if: github.event_name == 'schedule'
+        id: cadence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/upstream-sync.yml/runs?event=schedule&per_page=20"
+          last_run="$(curl --fail --silent --show-error \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${runs_url}" | \
+            jq -r --arg current "${GITHUB_RUN_ID}" '
+              [.workflow_runs[] | select(.id|tostring != $current) | select(.status == "completed")]
+              | sort_by(.created_at) | last | .created_at // empty')"
+          if [[ -z "${last_run}" ]]; then
+            echo "No completed scheduled run found; performing the first check."
+            echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          last_epoch="$(date -d "${last_run}" +%s)"
+          now_epoch="$(date +%s)"
+          elapsed=$((now_epoch - last_epoch))
+          if (( elapsed < 64800 )); then
+            echo "Only ${elapsed}s since the previous scheduled check; waiting for 64800s."
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "${elapsed}s since the previous scheduled check; continuing."
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out the mirror
+        if: steps.cadence.outputs.should_run != 'false'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge Codeberg changes
+        if: steps.cadence.outputs.should_run != 'false'
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "${UPSTREAM_REPOSITORY}"
+          git fetch --prune upstream "${UPSTREAM_BRANCH}"
+          upstream_ref="upstream/${UPSTREAM_BRANCH}"
+          if git merge-base --is-ancestor "${upstream_ref}" HEAD; then
+            echo "No Codeberg commits are newer than this mirror."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          git merge --no-edit "${upstream_ref}"
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+          echo "upstream_sha=$(git rev-parse "${upstream_ref}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Python
+        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
+        run: python -m pip install --upgrade pytest PyYAML tiktoken mypy flake8
+
+      - name: Run repository gates
+        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python check_repo.py
+          python check_refs.py
+          python check_budget.py
+          python check_commands.py
+          python check_routing.py
+          python -m pytest -q
+          python -m mypy $(find . -maxdepth 1 -name '*.py' -print) skills/exe-reverse/scripts/*.py
+          python -m flake8 $(find . -maxdepth 1 -name '*.py' -print) skills/exe-reverse/scripts/*.py
+
+      - name: Publish the verified merge
+        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
+        run: git push origin HEAD:${GITHUB_REF_NAME}
