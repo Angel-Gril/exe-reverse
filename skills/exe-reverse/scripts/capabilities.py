@@ -1334,6 +1334,13 @@ def main(argv=None):
         if results[0]['any_of']:
             print('any of    : %s' % ', '.join(results[0]['any_of']))
             print('present   : %s' % (', '.join(results[0]['alternatives_present']) or 'none'))
+            present_details = []
+            for atom in results[0]['alternatives_present'] or []:
+                detail = probe.atom(atom).get('detail', '')
+                if detail:
+                    present_details.append('%s [%s]' % (atom, detail))
+            if present_details:
+                print('present via: %s' % ', '.join(present_details))
         if results[0]['depends_on']:
             print('depends on: %s' % ', '.join(results[0]['depends_on']))
         print('state     : %s' % results[0]['state'])
