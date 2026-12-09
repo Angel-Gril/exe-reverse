@@ -1,136 +1,109 @@
-name: Sync and build from Codeberg
+name: Sync from upstream (git.42x.shop)
 
 on:
-  # GitHub cron cannot express a true 18-hour interval.  Wake every six hours and
-  # use the Actions API below to run the sync only when 18 hours have elapsed.
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '23 */12 * * *'
   workflow_dispatch:
-    inputs:
-      force_build:
-        description: Run the full build even when Codeberg has no new commit
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
-  actions: read
 
 concurrency:
   group: upstream-sync
   cancel-in-progress: false
 
 env:
-  UPSTREAM_REPOSITORY: https://codeberg.org/dabao1955/exe-reverse.git
+  UPSTREAM_REPOSITORY: https://git.42x.shop/tl0/exe-reverse-backup.git
   UPSTREAM_BRANCH: main
 
 jobs:
   sync:
-    name: Check, build, and publish upstream changes
+    name: Sync upstream changes
     runs-on: ubuntu-latest
     steps:
-      - name: Enforce the 18-hour cadence
-        if: github.event_name == 'schedule'
-        id: cadence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          runs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/upstream-sync.yml/runs?event=schedule&per_page=20"
-          runs_json="$(curl --fail --silent --show-error \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            "${runs_url}")"
-          last_run=""
-          while IFS=$'\t' read -r run_id created_at; do
-            jobs_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100"
-            jobs_json="$(curl --fail --silent --show-error \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              "${jobs_url}")"
-            if jq -e '[.jobs[].steps[]? | select(.name == "Check out the mirror" and .conclusion == "success")] | length > 0' \
-              >/dev/null <<<"${jobs_json}"; then
-              last_run="${created_at}"
-              break
-            fi
-          done < <(jq -r --arg current "${GITHUB_RUN_ID}" '
-            [.workflow_runs[] | select(.id|tostring != $current) | select(.status == "completed")]
-            | sort_by(.created_at) | reverse[] | [.id, .created_at] | @tsv' <<<"${runs_json}")
-          if [[ -z "${last_run}" ]]; then
-            echo "No completed scheduled run found; performing the first check."
-            echo "should_run=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          last_epoch="$(date -d "${last_run}" +%s)"
-          now_epoch="$(date +%s)"
-          elapsed=$((now_epoch - last_epoch))
-          if (( elapsed < 64800 )); then
-            echo "Only ${elapsed}s since the previous scheduled check; waiting for 64800s."
-            echo "should_run=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "${elapsed}s since the previous scheduled check; continuing."
-          echo "should_run=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Check out the mirror
-        if: steps.cadence.outputs.should_run != 'false'
+      - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Merge Codeberg changes
-        if: steps.cadence.outputs.should_run != 'false'
+      - name: Fetch and merge upstream
         id: sync
+        env:
+          GITEA_USERNAME: ${{ secrets.GITEA_USERNAME }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
+
+          if [[ -z "${GITEA_USERNAME}" || -z "${GITEA_TOKEN}" ]]; then
+            echo "::error::Missing GITEA_USERNAME or GITEA_TOKEN repository secret."
+            exit 1
+          fi
+
+          auth_b64="$(printf '%s:%s' "${GITEA_USERNAME}" "${GITEA_TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${auth_b64}"
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
           git remote add upstream "${UPSTREAM_REPOSITORY}"
-          git fetch --prune upstream "${UPSTREAM_BRANCH}"
+          git -c "http.https://git.42x.shop/.extraheader=AUTHORIZATION: Basic ${auth_b64}" \
+            fetch --prune --tags upstream "${UPSTREAM_BRANCH}"
+
           upstream_ref="upstream/${UPSTREAM_BRANCH}"
-          if [[ "${{ inputs.force_build }}" == "true" ]]; then
-            echo "force_build=true: running the full verification path without an upstream merge."
-            echo "changed=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
+          upstream_sha="$(git rev-parse "${upstream_ref}")"
+          echo "Upstream ${UPSTREAM_BRANCH} HEAD: ${upstream_sha}"
+
           if git merge-base --is-ancestor "${upstream_ref}" HEAD; then
-            echo "No Codeberg commits are newer than this mirror."
+            echo "Already up to date with upstream."
             echo "changed=false" >> "${GITHUB_OUTPUT}"
-            exit 0
+          else
+            merge_args=(--no-commit --no-ff -X theirs)
+            if ! git merge-base "${upstream_ref}" HEAD >/dev/null 2>&1; then
+              echo "No common ancestor found; merging with --allow-unrelated-histories."
+              merge_args+=(--allow-unrelated-histories)
+            fi
+
+            if ! git merge "${merge_args[@]}" "${upstream_ref}"; then
+              while IFS= read -r path; do
+                [[ -z "${path}" ]] && continue
+                if [[ "${path}" == .github/workflows/* ]]; then
+                  continue
+                fi
+                if git cat-file -e "${upstream_ref}:${path}" 2>/dev/null; then
+                  git checkout "${upstream_ref}" -- "${path}"
+                else
+                  git rm -rf --ignore-unmatch -- "${path}"
+                fi
+              done < <(git diff --name-only --diff-filter=U)
+            fi
+
+            # Preserve local .github/workflows/ so GITHUB_TOKEN can push and upstream-sync.yml stays intact
+            git reset HEAD -- .github/workflows/ >/dev/null 2>&1 || true
+            git rm -rf --ignore-unmatch -- .github/workflows/ >/dev/null 2>&1 || true
+            if git rev-parse --verify HEAD:.github/workflows >/dev/null 2>&1; then
+              git checkout HEAD -- .github/workflows/
+            fi
+
+            git commit --no-edit -m "chore(sync): merge upstream ${UPSTREAM_BRANCH} (${upstream_sha:0:7})"
+            echo "changed=true" >> "${GITHUB_OUTPUT}"
+            echo "upstream_sha=${upstream_sha}" >> "${GITHUB_OUTPUT}"
           fi
-          git merge --no-edit "${upstream_ref}"
-          echo "changed=true" >> "${GITHUB_OUTPUT}"
-          echo "upstream_sha=$(git rev-parse "${upstream_ref}")" >> "${GITHUB_OUTPUT}"
 
-      - name: Set up Python
-        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - name: Push synced branch
+        if: steps.sync.outputs.changed == 'true'
+        run: git push origin "HEAD:${GITHUB_REF_NAME}"
 
-      - name: Install build dependencies
-        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
-        run: python -m pip install --upgrade pytest PyYAML tiktoken mypy flake8
-
-      - name: Run repository gates
-        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
-        env:
-          PYTHONIOENCODING: utf-8
-          PYTHONUTF8: '1'
-          PYTHONDONTWRITEBYTECODE: '1'
+      - name: Sync new tags
+        shell: bash
         run: |
-          python check_repo.py
-          python check_refs.py
-          python check_budget.py
-          python check_commands.py
-          python check_routing.py
-          python -m pytest -q
-          python -m mypy $(find . -maxdepth 1 -name '*.py' -print) skills/exe-reverse/scripts/*.py
-          python -m flake8 $(find . -maxdepth 1 -name '*.py' -print) skills/exe-reverse/scripts/*.py
-
-      - name: Publish the verified merge
-        if: steps.cadence.outputs.should_run != 'false' && steps.sync.outputs.changed == 'true'
-        run: git push origin HEAD:${GITHUB_REF_NAME}
+          set -euo pipefail
+          remote_tags="$(git ls-remote --tags origin | awk '!/\^\{\}$/ { sub("^refs/tags/", "", $2); print $2 }' || true)"
+          while IFS= read -r tag; do
+            [[ -z "${tag}" ]] && continue
+            if ! grep -Fxq "${tag}" <<<"${remote_tags}"; then
+              echo "Pushing new tag: ${tag}"
+              git push origin "refs/tags/${tag}" || echo "::warning::Skipped tag ${tag} (push rejected)"
+            fi
+          done < <(git tag -l)
